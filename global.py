@@ -4,6 +4,7 @@ import time
 import datetime
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.errors import MessageIdInvalidError
 
 # ============================================================
 # CONFIGURACIÓN GLOBAL
@@ -16,8 +17,8 @@ SESSION_STRING = os.environ.get("TELEGRAM_SESSION", "").strip()
 PRODUCTOS_FILE = "productos.txt"
 MAX_PRICE = 6.0
 
-TIMEOUT = 120
-CLICK_TIMEOUT = 3
+TIMEOUT = 120                          # ← respuesta general del bot (era 45)
+CLICK_TIMEOUT = 5                      # ← callback answer (era 3)
 MAX_RETRIES = 2
 RETRY_SLEEP = 1
 HEADER_ATTEMPTS = 2
@@ -30,12 +31,12 @@ MAX_PAGES = 300
 
 # ─── View all information ───
 VIEWALL_CAPTURE_TIMEOUT = 8
-VIEWALL_SILENCE_THRESHOLD = 0.3       # silencio corto cuando YA llegó todo
-VIEWALL_SILENCE_LONG = 2.0            # ← v9.9: silencio largo si FALTAN mensajes
-VIEWALL_MIN_MESSAGES = 3              # mínimo para aplicar silencio corto
+VIEWALL_SILENCE_THRESHOLD = 0.3
+VIEWALL_SILENCE_LONG = 2.0
+VIEWALL_MIN_MESSAGES = 3
 USE_VIEWALL = os.environ.get("USE_VIEWALL", "1").strip() not in ("0", "false", "False", "no")
 
-# ─── Log verbose (imprime rechazos y todos los items) ───
+# ─── Log verbose ───
 VERBOSE_PAGES = os.environ.get("VERBOSE_PAGES", "1").strip() == "1"
 
 # ─── Disparo cruzado ───
@@ -61,7 +62,9 @@ if not os.path.exists(PRODUCTOS_FILE):
 client = TelegramClient(
     StringSession(SESSION_STRING) if SESSION_STRING else "telegram_session",
     API_ID,
-    API_HASH
+    API_HASH,
+    catch_up=False,           # ← FIX: elimina PersistentTimestampOutdatedError
+    auto_reconnect=True,
 )
 
 INSUFFICIENT_MSG = "Current user's account balance is insufficient. Please return to the homepage to recharge or adjust the amount."
@@ -118,8 +121,19 @@ class BotWorker:
         self.metrics = {}
         self.page_cache = {}
 
+        # ─── FIX: flag para cortar TODO el flujo ───
+        self.stop_requested = False
+        self.stop_reason = None
+        self.dead_messages = set()   # message.id que devolvieron MessageIdInvalid
+
     def wlog(self, msg):
         log(f"[{self.name}] {msg}")
+
+    def request_stop(self, reason):
+        if not self.stop_requested:
+            self.stop_requested = True
+            self.stop_reason = reason
+            self.wlog(f"🛑 STOP REQUESTED: {reason}")
 
     def reset_metrics(self, trigger_name):
         self.metrics = {
@@ -131,11 +145,12 @@ class BotWorker:
             "purchases_insufficient": 0, "purchases_header_fail": 0,
             "purchases_no_response": 0, "purchases_check_missing": 0,
             "clicks_total": 0, "clicks_timeout": 0, "clicks_error": 0,
+            "clicks_message_invalid": 0,
             "clicks_success_first_try": 0, "clicks_success_after_retry": 0,
             "header_card_retries": 0, "header_check_retries": 0,
             "refunds_detected": 0, "no_stock_exits": 0,
             "viewall_used": 0, "viewall_messages": 0, "viewall_matched": 0,
-            "viewall_incomplete": 0,  # ← v9.9: cuántas veces llegaron < expected
+            "viewall_incomplete": 0,
             "viewall_capture_time": [],
             "response_times": [], "page_times": [], "purchase_times": [],
             "phase_times": {},
@@ -166,6 +181,8 @@ class BotWorker:
         print(f"  ✗ Saldo insuficiente:  {m['purchases_insufficient']}")
         print(f"  💰 Refunds:            {m['refunds_detected']}")
         print(f"  📭 Sin stock (exits):  {m['no_stock_exits']}")
+        if self.stop_requested:
+            print(f"  🛑 STOP REASON:        {self.stop_reason}")
         print()
         print(f"  🔥 View-all usado:     {m['viewall_used']}")
         print(f"     - Mensajes capturados: {m['viewall_messages']}")
@@ -180,6 +197,7 @@ class BotWorker:
         print(f"    - Éxito tras retry:  {m['clicks_success_after_retry']}")
         print(f"    - Timeouts de clic:  {m['clicks_timeout']}")
         print(f"    - Errores de clic:   {m['clicks_error']}")
+        print(f"    - MessageIdInvalid:  {m['clicks_message_invalid']}")
         print(f"  Reintentos cabecera tarjeta: {m['header_card_retries']}")
         print(f"  Reintentos cabecera check:   {m['header_check_retries']}")
         print()
@@ -254,18 +272,7 @@ class BotWorker:
         self.wlog(f"   [poll] ⏱ TIMEOUT tras {timeout}s (polls={poll_count})")
         return None
 
-    # ========================================================
-    # v9.9: captura múltiple con silence threshold inteligente
-    # ========================================================
     async def wait_for_multiple_responses(self, baseline_id, expected_count, timeout=VIEWALL_CAPTURE_TIMEOUT):
-        """
-        Captura múltiples mensajes del View All.
-        Reglas de salida:
-        - Si llegan >= expected_count → salir rápido (silencio corto 0.3s)
-        - Si hay silencio > 0.3s Y ya tenemos >= expected_count → salir
-        - Si hay silencio > 2.0s Y faltan mensajes (>= MIN_MESSAGES) → salir (raro, pero esperar más)
-        - Si timeout total (8s) → salir con lo que haya
-        """
         t0 = time.monotonic()
         deadline = t0 + timeout
         captured = []
@@ -296,12 +303,10 @@ class BotWorker:
                 last_msg_time = time.monotonic()
                 self.wlog(f"   [multi] +{new_in_this_poll} mensajes (total={len(captured)}/{expected_count})")
 
-            # Objetivo alcanzado
             if len(captured) >= expected_count:
                 self.wlog(f"   [multi] ✅ Objetivo alcanzado ({len(captured)}/{expected_count})")
                 break
 
-            # Silence check (v9.9: inteligente según cuántos faltan)
             if last_msg_time is not None:
                 silence = time.monotonic() - last_msg_time
                 if len(captured) >= expected_count and silence > VIEWALL_SILENCE_THRESHOLD:
@@ -322,19 +327,40 @@ class BotWorker:
         return captured
 
     async def click_and_wait_with_retry(self, message, text, timeout=TIMEOUT, max_retries=MAX_RETRIES):
+        """
+        FIX v9.10:
+        - Si el mensaje ya está muerto (MessageIdInvalidError) corta inmediatamente
+          sin gastar los 2×TIMEOUT reintentando.
+        """
         self.metrics["clicks_total"] += 1
+
+        if message.id in self.dead_messages:
+            self.wlog(f"   [click] Mensaje id={message.id} marcado como muerto, saltando")
+            self.metrics["clicks_message_invalid"] += 1
+            return None
+
         for attempt in range(1, max_retries + 1):
             baseline_id, baseline_sig = await self.get_baseline()
             self.wlog(f"   [click] Intento {attempt}/{max_retries} para '{text[:50]}...'")
             click_task = asyncio.create_task(message.click(text=text))
+            abort_reason = None
             try:
                 await asyncio.wait_for(click_task, timeout=CLICK_TIMEOUT)
             except asyncio.TimeoutError:
                 self.metrics["clicks_timeout"] += 1
                 self.wlog(f"   [click] ⏱ Timeout de clic (>{CLICK_TIMEOUT}s, intento {attempt})")
+            except MessageIdInvalidError as e:
+                self.metrics["clicks_message_invalid"] += 1
+                self.dead_messages.add(message.id)
+                self.wlog(f"   [click] ✗ MessageIdInvalid → mensaje id={message.id} muerto. Cortando reintentos.")
+                abort_reason = "message_invalid"
             except Exception as e:
                 self.metrics["clicks_error"] += 1
                 self.wlog(f"   [click] ✗ Error: {e!r} (intento {attempt})")
+
+            if abort_reason == "message_invalid":
+                return None
+
             response = await self.wait_for_response(baseline_id, baseline_sig, timeout, attempt)
             if response is not None:
                 if attempt == 1:
@@ -356,13 +382,15 @@ class BotWorker:
     def load_products(self):
         products = []
         self.wlog("Cargando productos.txt...")
-        with open(PRODUCTOS_FILE, "r", encoding="utf-8") as f:
+        with open(PRODUCTOS_FILE, "r", encoding="utf-8-sig") as f:   # utf-8-sig quita BOM
             for line_number, line in enumerate(f, 1):
-                product_id = line.strip()
+                product_id = line.strip().strip("\r\n").strip()
                 if not product_id:
                     continue
                 products.append({"id": product_id, "priority": line_number})
         self.wlog(f"[DEBUG] IDs cargados: {len(products)}")
+        if products:
+            self.wlog(f"[DEBUG] Muestra: {[p['id'] for p in products[:5]]}")
         return products
 
     def print_message(self, message):
@@ -444,12 +472,8 @@ class BotWorker:
                 pass
 
         return {
-            "message": msg,
-            "bin": bin_val,
-            "base": base_val,
-            "check_btn": check_btn,
-            "check_price": check_price,
-            "text": text,
+            "message": msg, "bin": bin_val, "base": base_val,
+            "check_btn": check_btn, "check_price": check_price, "text": text,
         }
 
     def filter_page_items(self, items, products, page_num):
@@ -495,6 +519,8 @@ class BotWorker:
 
     async def navigate_to_page(self, current_page, target_page, message):
         while current_page < target_page:
+            if self.stop_requested:
+                return None
             next_btn = self.find_button(message, "next page ➡️")
             if not next_btn:
                 self.wlog("No se encontró botón next page")
@@ -505,6 +531,8 @@ class BotWorker:
             message = new_msg
             current_page += 1
         while current_page > target_page:
+            if self.stop_requested:
+                return None
             prev_btn = self.find_button(message, "Previous")
             if not prev_btn:
                 self.wlog("No se encontró botón Previous")
@@ -534,14 +562,17 @@ class BotWorker:
         except asyncio.TimeoutError:
             self.metrics["clicks_timeout"] += 1
             self.wlog(f"   [viewall] ⏱ Timeout de clic")
+        except MessageIdInvalidError:
+            self.metrics["clicks_message_invalid"] += 1
+            self.dead_messages.add(list_message.id)
+            self.wlog(f"   [viewall] ✗ MessageIdInvalid. Fallback a flujo normal.")
+            return None
         except Exception as e:
             self.metrics["clicks_error"] += 1
             self.wlog(f"   [viewall] ✗ Error de clic: {e!r}")
 
         details = await self.wait_for_multiple_responses(
-            baseline_id,
-            expected_count=total_items_in_list,
-            timeout=VIEWALL_CAPTURE_TIMEOUT,
+            baseline_id, expected_count=total_items_in_list, timeout=VIEWALL_CAPTURE_TIMEOUT,
         )
         self.metrics["viewall_used"] += 1
         self.metrics["viewall_messages"] += len(details)
@@ -555,11 +586,9 @@ class BotWorker:
 
         matches = []
         parsed_used = set()
-
         for rec in purchase_list:
             rec_id = rec["id"]
             rec_base = self.extract_base(rec["item"])
-
             for idx, p in enumerate(parsed):
                 if idx in parsed_used:
                     continue
@@ -579,6 +608,10 @@ class BotWorker:
 
         total_ok = 0
         for rec, p in matches:
+            if self.stop_requested:
+                self.wlog(f"   🛑 stop_requested activo → cortando página")
+                break
+
             item_start = time.monotonic()
 
             if not p["check_btn"]:
@@ -606,9 +639,10 @@ class BotWorker:
                 continue
 
             if INSUFFICIENT_MSG in final_text:
-                self.wlog(f"   ✗ Saldo insuficiente. Deteniendo página.")
+                self.wlog(f"   ✗ Saldo insuficiente. SOLICITANDO STOP GLOBAL.")
                 self.metrics["purchases_insufficient"] += 1
                 self.metrics["purchase_times"].append((rec["id"], time.monotonic() - item_start, "insufficient"))
+                self.request_stop("saldo insuficiente (viewall)")
                 return total_ok
 
             if "Order failed" in final_text:
@@ -647,6 +681,10 @@ class BotWorker:
             return True, current_page, message
 
         for card_attempt in range(1, HEADER_ATTEMPTS + 1):
+            if self.stop_requested:
+                self.wlog(f"   🛑 stop_requested activo → cortando compra")
+                return False, current_page, message
+
             if card_attempt > 1:
                 self.metrics["header_card_retries"] += 1
                 self.wlog(f"   🔄 [TARJETA] Reintento {card_attempt - 1}/{HEADER_ATTEMPTS - 1}...")
@@ -667,10 +705,12 @@ class BotWorker:
 
             self.used_buttons.add(record["item"])
 
+            # ─── FIX v9.10: detectar insuficiente en la primera respuesta ───
             if response.text and INSUFFICIENT_MSG in response.text:
                 self.metrics["purchases_insufficient"] += 1
                 self.metrics["purchase_times"].append((record["id"], time.monotonic() - item_start, "insufficient"))
-                return True, current_page, message
+                self.request_stop("saldo insuficiente (respuesta inicial)")
+                return False, current_page, message
 
             if response.text and CARD_HEADER_FAIL_MSG in response.text:
                 self.wlog("   ⚠️ Error cabecera tras TARJETA.")
@@ -688,6 +728,10 @@ class BotWorker:
 
             self.wlog(f"   -> [CHECK] {CHECK_ATTEMPTS} intento(s) disponible(s)")
             for check_attempt in range(1, CHECK_ATTEMPTS + 1):
+                if self.stop_requested:
+                    self.wlog(f"   🛑 stop_requested activo → cortando check")
+                    return False, current_page, message
+
                 if check_attempt > 1:
                     self.metrics["header_check_retries"] += 1
                     self.wlog(f"   🔄 [CHECK] Reintento {check_attempt - 1}/{CHECK_ATTEMPTS - 1}...")
@@ -709,7 +753,8 @@ class BotWorker:
                 if INSUFFICIENT_MSG in final_text:
                     self.metrics["purchases_insufficient"] += 1
                     self.metrics["purchase_times"].append((record["id"], time.monotonic() - item_start, "insufficient_check"))
-                    return True, current_page, message
+                    self.request_stop("saldo insuficiente (check)")
+                    return False, current_page, message
 
                 if "Order failed" in final_text:
                     self.metrics["purchases_order_failed"] += 1
@@ -736,30 +781,54 @@ class BotWorker:
         return True, current_page, message
 
     async def start_flow(self, max_retries=3):
+        """
+        FIX v9.10: reintentos independientes por paso.
+        Si 'Country' tuvo éxito, NO se reenvía al reintentar 'CO'.
+        """
+        # ─── Step 1: Country ───
+        country_msg = None
         for attempt in range(1, max_retries + 1):
-            self.wlog(f"=== Intento {attempt}/{max_retries} ===")
+            t0 = time.monotonic()
+            self.wlog(f"[1] Enviando 'Country'... (intento {attempt}/{max_retries})")
+            country_msg = await self.send_and_wait("Country")
+            elapsed = time.monotonic() - t0
+            if country_msg:
+                self.wlog(f"   (Respuesta 'Country' en {elapsed:.2f}s)")
+                break
+            self.wlog(f"   ✗ Sin respuesta a 'Country' tras {elapsed:.2f}s")
+            await asyncio.sleep(2)
 
-            self.wlog("[1] Enviando 'Country'...")
-            message = await self.send_and_wait("Country")
-            if not message:
-                self.wlog("No hubo respuesta a 'Country'")
-                await asyncio.sleep(2)
-                continue
+        if not country_msg:
+            self.wlog("No se pudo obtener respuesta a 'Country'.")
+            return None
 
-            self.wlog("[2] Enviando 'CO'...")
-            message = await self.send_and_wait("CO")
-            if not message:
-                self.wlog("No hubo respuesta a 'CO'")
-                await asyncio.sleep(2)
-                continue
+        # ─── Step 2: CO ───
+        co_msg = None
+        for attempt in range(1, max_retries + 1):
+            t0 = time.monotonic()
+            self.wlog(f"[2] Enviando 'CO'... (intento {attempt}/{max_retries})")
+            co_msg = await self.send_and_wait("CO")
+            elapsed = time.monotonic() - t0
+            if co_msg:
+                self.wlog(f"   (Respuesta 'CO' en {elapsed:.2f}s)")
+                break
+            self.wlog(f"   ✗ Sin respuesta a 'CO' tras {elapsed:.2f}s")
+            await asyncio.sleep(2)
 
-            self.wlog("✅ Listo en pantalla de tarjetas")
-            return message
-        return None
+        if not co_msg:
+            self.wlog("No se pudo obtener respuesta a 'CO'.")
+            return None
+
+        self.wlog("✅ Listo en pantalla de tarjetas")
+        return co_msg
 
     async def run(self, trigger_name):
         self.page_cache.clear()
         self.reset_metrics(trigger_name)
+        self.stop_requested = False
+        self.stop_reason = None
+        self.dead_messages.clear()
+
         self.wlog(f">>> INICIANDO FLUJO (trigger={trigger_name}) <<<")
 
         while True:
@@ -792,6 +861,10 @@ class BotWorker:
             total = 0
 
             while True:
+                if self.stop_requested:
+                    self.wlog(f"🛑 STOP REQUESTED ({self.stop_reason}) → fin del recorrido de páginas")
+                    break
+
                 page_t0 = time.monotonic()
                 self.metrics["pages_visited"] += 1
                 items = self.get_items(message)
@@ -835,6 +908,9 @@ class BotWorker:
                         if ok_count is not None:
                             total += ok_count
                             self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
+                            if self.stop_requested:
+                                self.wlog(f"🛑 STOP REQUESTED tras viewall ({self.stop_reason})")
+                                break
                             next_btn = self.find_button(message, "next page ➡️")
                             if not next_btn:
                                 self.wlog("Fin del recorrido")
@@ -852,12 +928,21 @@ class BotWorker:
                             self.wlog("   Fallback a flujo normal")
 
                     for rec in purchase_list:
+                        if self.stop_requested:
+                            self.wlog(f"🛑 STOP REQUESTED ({self.stop_reason}) → cortando compras")
+                            break
                         success, current_page, message = await self.purchase_item(rec, current_page, message)
+                        if not success:
+                            break
                         total += 1
                 else:
                     self.wlog(f"   ✗ 0 válidas (cacheada para próximos ciclos)")
 
                 self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
+
+                if self.stop_requested:
+                    self.wlog(f"🛑 STOP REQUESTED ({self.stop_reason}) → fin del recorrido")
+                    break
 
                 next_btn = self.find_button(message, "next page ➡️")
                 if not next_btn:
@@ -877,6 +962,8 @@ class BotWorker:
 
             if self.refund_detected:
                 self.wlog("✅ Refund detectado. Reiniciando (cache preservada)...")
+                self.stop_requested = False
+                self.stop_reason = None
                 continue
 
             self.wlog("⏳ Esperando hasta 2 min por refunds...")
@@ -884,6 +971,8 @@ class BotWorker:
                 await asyncio.wait_for(self.refund_event.wait(), timeout=120)
                 self.wlog("✅ Refund detectado. Reiniciando (cache preservada)...")
                 self.refund_event.clear()
+                self.stop_requested = False
+                self.stop_reason = None
                 continue
             except asyncio.TimeoutError:
                 self.wlog("⏰ Sin refunds. Fin.")
@@ -998,7 +1087,6 @@ async def fire_both(source, is_manual=False):
 # ============================================================
 # HANDLERS
 # ============================================================
-
 async def old_trigger1_handler(event):
     if event.message.out:
         return
@@ -1130,7 +1218,7 @@ async def run_forever():
             client.add_event_handler(refund_handler, events.NewMessage())
             client.add_event_handler(manual_trigger_handler, events.NewMessage(outgoing=True))
 
-            log(">>> SERVICIO v9.9 ACTIVO — SILENCE INTELIGENTE <<<")
+            log(">>> SERVICIO v9.10 ACTIVO — STOP GLOBAL + PER-STEP RETRY <<<")
             log(f">>> Logueado como: {me.first_name} (@{me.username}) <<<")
 
             if ENABLE_OLD:
@@ -1140,6 +1228,8 @@ async def run_forever():
 
             log(f">>> [NEW] ✅ ACTIVO | Bot: {worker_new.bot_username} <<<")
             log(f">>> Cooldown cruzado: {CROSS_TRIGGER_COOLDOWN}s <<<")
+            log(f">>> TIMEOUT: {TIMEOUT}s | CLICK_TIMEOUT: {CLICK_TIMEOUT}s <<<")
+            log(f">>> catch_up=False (sin PersistentTimestampOutdatedError) <<<")
             log(f">>> USE_VIEWALL: {USE_VIEWALL} | Silence corto: {VIEWALL_SILENCE_THRESHOLD}s | Silence largo: {VIEWALL_SILENCE_LONG}s <<<")
             log(f">>> VERBOSE_PAGES: {VERBOSE_PAGES} | Cache de páginas: ACTIVADA <<<")
             log(f">>> Whitelist: {TRIGGER_WHITELIST} (case-insensitive) <<<")
@@ -1158,5 +1248,5 @@ async def run_forever():
             await asyncio.sleep(15)
 
 
-log(">>> Iniciando servicio v9.9 — silence inteligente <<<")
+log(">>> Iniciando servicio v9.10 — stop global + per-step retry <<<")
 client.loop.run_until_complete(run_forever())
