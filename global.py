@@ -1035,8 +1035,8 @@ worker_old = BotWorker(
 
 worker_new = BotWorker(
     name="NEW",
-    bot_username="@Globalks5_Bot",
-    trigger_username="globalks5_bot",
+    bot_username="@xiaoyuCC_bot",
+    trigger_username="xiaoyuCC_bot",
     trigger_whitelist=TRIGGER_WHITELIST,
     trigger_username_2=None,
     trigger_whitelist_2=[],
