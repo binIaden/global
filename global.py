@@ -17,6 +17,14 @@ SESSION_STRING = os.environ.get("TELEGRAM_SESSION", "").strip()
 PRODUCTOS_FILE = "productos.txt"
 MAX_PRICE = 6.0
 
+# ─── Filtro por fecha ───
+# Los items están ordenados por fecha (más nuevos primero) en la tienda.
+# Formato base: YYYY_MM_DD_...
+# Ej: 441080 | $2.88 | 2026_12_26_CA_BR_SG(No accurate billing)(Ace*****)
+TODAY_ONLY = os.environ.get("TODAY_ONLY", "1").strip() not in ("0", "false", "False", "no")
+# Parar en la primera página SIN items del día (seguro porque la tienda ordena por fecha)
+STOP_ON_FIRST_EMPTY_PAGE = os.environ.get("STOP_ON_FIRST_EMPTY_PAGE", "1").strip() in ("1", "true", "True", "yes")
+
 TIMEOUT = 120                          # ← respuesta general del bot (era 45)
 CLICK_TIMEOUT = 5                      # ← callback answer (era 3)
 MAX_RETRIES = 2
@@ -126,6 +134,9 @@ class BotWorker:
         self.stop_reason = None
         self.dead_messages = set()   # message.id que devolvieron MessageIdInvalid
 
+        # ─── Fecha de hoy en formato YYYY_MM_DD (se refresca al inicio de cada run) ───
+        self.today_str = datetime.datetime.now().strftime("%Y_%m_%d")
+
     def wlog(self, msg):
         log(f"[{self.name}] {msg}")
 
@@ -141,6 +152,7 @@ class BotWorker:
             "trigger_name": trigger_name,
             "pages_visited": 0, "pages_skipped_cache": 0,
             "items_analyzed": 0, "items_valid": 0,
+            "items_today": 0,
             "purchases_ok": 0, "purchases_order_failed": 0,
             "purchases_insufficient": 0, "purchases_header_fail": 0,
             "purchases_no_response": 0, "purchases_check_missing": 0,
@@ -171,6 +183,7 @@ class BotWorker:
         print(f"  Páginas visitadas:     {m['pages_visited']}")
         print(f"  Páginas saltadas cache: {m['pages_skipped_cache']}")
         print(f"  Artículos analizados:  {m['items_analyzed']}")
+        print(f"  Artículos de HOY:      {m['items_today']}")
         print(f"  Artículos válidos:     {m['items_valid']}")
         print()
         print(f"  ✅ Compras OK:         {m['purchases_ok']}")
@@ -451,6 +464,14 @@ class BotWorker:
         parts = item_text.split("|")
         return parts[2].strip() if len(parts) >= 3 else None
 
+    # ─── NUEVO: filtro de fecha ───
+    def is_today_item(self, item_text):
+        """True si la base del item empieza con la fecha de hoy (YYYY_MM_DD)."""
+        base = self.extract_base(item_text)
+        if not base:
+            return False
+        return base.startswith(self.today_str)
+
     def parse_detail_message(self, msg):
         text = msg.text or ""
         bin_val = None
@@ -480,9 +501,14 @@ class BotWorker:
         product_ids = {p["id"]: p["priority"] for p in products}
         valid = []
         rejected = []
+        today_str = self.today_str
 
         if VERBOSE_PAGES:
-            self.wlog(f"   [debug] Analizando {len(items)} artículos de la página {page_num}...")
+            if TODAY_ONLY:
+                today_count = sum(1 for it in items if self.is_today_item(it))
+                self.wlog(f"   [debug] Pág {page_num} | items con fecha '{today_str}': {today_count}/{len(items)}")
+            else:
+                self.wlog(f"   [debug] Analizando {len(items)} artículos de la página {page_num}...")
 
         for item in items:
             self.metrics["items_analyzed"] += 1
@@ -497,6 +523,15 @@ class BotWorker:
             if price > MAX_PRICE:
                 rejected.append(f"{item_id} | ${price:.2f} | ✗ precio > {MAX_PRICE}")
                 continue
+
+            # ─── Filtro por fecha de hoy ───
+            if TODAY_ONLY:
+                base = self.extract_base(item)
+                if not base or not base.startswith(today_str):
+                    rejected.append(f"{item_id} | ✗ fecha base '{base}' ≠ hoy '{today_str}'")
+                    continue
+                self.metrics["items_today"] += 1
+
             self.wlog(f"   [debug] Pág {page_num} | {item_id} | ${price:.2f} | ✓ VÁLIDO")
             self.metrics["items_valid"] += 1
             valid.append({
@@ -829,6 +864,17 @@ class BotWorker:
         self.stop_reason = None
         self.dead_messages.clear()
 
+        # ─── Refrescar fecha de hoy (rollover de medianoche) ───
+        self.today_str = datetime.datetime.now().strftime("%Y_%m_%d")
+        if TODAY_ONLY:
+            self.wlog(f"📅 Filtro fecha ACTIVO: solo items con base '{self.today_str}'")
+        else:
+            self.wlog(f"📅 Filtro fecha DESACTIVADO (TODAY_ONLY=0)")
+        if STOP_ON_FIRST_EMPTY_PAGE and TODAY_ONLY:
+            self.wlog(f"🛑 STOP en primera página sin items del día: ACTIVO")
+        else:
+            self.wlog(f"🛑 STOP en primera página sin items del día: DESACTIVADO")
+
         self.wlog(f">>> INICIANDO FLUJO (trigger={trigger_name}) <<<")
 
         while True:
@@ -876,6 +922,12 @@ class BotWorker:
                     self.wlog(f"===== PÁGINA {current_page} ===== (⏩ CACHE: {len(items)} items idénticos)")
                     self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
 
+                    # ─── STOP si la página cacheada no tiene items del día ───
+                    if STOP_ON_FIRST_EMPTY_PAGE and TODAY_ONLY:
+                        if not any(self.is_today_item(it) for it in items):
+                            self.wlog(f"   🛑 Página {current_page} (cache) sin items del día → fin del recorrido")
+                            break
+
                     next_btn = self.find_button(message, "next page ➡️")
                     if not next_btn:
                         self.wlog("Fin del recorrido")
@@ -896,6 +948,10 @@ class BotWorker:
 
                 if not purchase_list:
                     self.page_cache[current_page] = items_tuple
+                    if STOP_ON_FIRST_EMPTY_PAGE and TODAY_ONLY:
+                        self.wlog(f"   🛑 Página {current_page} sin items del día (y orden por fecha) → fin del recorrido")
+                        self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
+                        break
 
                 if purchase_list:
                     self.wlog(f"   → {len(purchase_list)} válidas en esta página:")
@@ -1218,7 +1274,7 @@ async def run_forever():
             client.add_event_handler(refund_handler, events.NewMessage())
             client.add_event_handler(manual_trigger_handler, events.NewMessage(outgoing=True))
 
-            log(">>> SERVICIO v9.10 ACTIVO — STOP GLOBAL + PER-STEP RETRY <<<")
+            log(">>> SERVICIO v9.11 ACTIVO — STOP GLOBAL + PER-STEP RETRY + FILTRO FECHA <<<")
             log(f">>> Logueado como: {me.first_name} (@{me.username}) <<<")
 
             if ENABLE_OLD:
@@ -1235,6 +1291,8 @@ async def run_forever():
             log(f">>> Whitelist: {TRIGGER_WHITELIST} (case-insensitive) <<<")
             log(f">>> Manuales: '{MANUAL_WORD_BOTH}' (ambos), '{MANUAL_WORD_OLD}', '{MANUAL_WORD_NEW}' <<<")
             log(f">>> Precio máx: ${MAX_PRICE} | Tarjeta: {HEADER_ATTEMPTS} | Check: {CHECK_ATTEMPTS} | Clic: {MAX_RETRIES}x cada {RETRY_SLEEP}s <<<")
+            log(f">>> Filtro fecha: TODAY_ONLY={TODAY_ONLY} | STOP_ON_FIRST_EMPTY_PAGE={STOP_ON_FIRST_EMPTY_PAGE} <<<")
+            log(f">>> Formato fecha esperado en base: YYYY_MM_DD (ej: 2026_12_27_...) <<<")
 
             await client.run_until_disconnected()
 
@@ -1248,5 +1306,5 @@ async def run_forever():
             await asyncio.sleep(15)
 
 
-log(">>> Iniciando servicio v9.10 — stop global + per-step retry <<<")
+log(">>> Iniciando servicio v9.11 — stop global + per-step retry + filtro fecha <<<")
 client.loop.run_until_complete(run_forever())
