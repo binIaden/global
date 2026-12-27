@@ -85,7 +85,8 @@ def _ts():
 
 
 def log(msg):
-    print(f"[{_ts()}] {msg}")
+    # flush=True → cada línea sale al instante (evita buffering en VMs/cloud)
+    print(f"[{_ts()}] {msg}", flush=True)
 
 
 def fmt_secs(s):
@@ -1274,7 +1275,7 @@ async def run_forever():
             client.add_event_handler(refund_handler, events.NewMessage())
             client.add_event_handler(manual_trigger_handler, events.NewMessage(outgoing=True))
 
-            log(">>> SERVICIO v9.11 ACTIVO — STOP GLOBAL + PER-STEP RETRY + FILTRO FECHA <<<")
+            log(">>> SERVICIO v9.12 ACTIVO — STOP GLOBAL + PER-STEP RETRY + FILTRO FECHA + LOG FLUSH <<<")
             log(f">>> Logueado como: {me.first_name} (@{me.username}) <<<")
 
             if ENABLE_OLD:
@@ -1293,6 +1294,7 @@ async def run_forever():
             log(f">>> Precio máx: ${MAX_PRICE} | Tarjeta: {HEADER_ATTEMPTS} | Check: {CHECK_ATTEMPTS} | Clic: {MAX_RETRIES}x cada {RETRY_SLEEP}s <<<")
             log(f">>> Filtro fecha: TODAY_ONLY={TODAY_ONLY} | STOP_ON_FIRST_EMPTY_PAGE={STOP_ON_FIRST_EMPTY_PAGE} <<<")
             log(f">>> Formato fecha esperado en base: YYYY_MM_DD (ej: 2026_12_27_...) <<<")
+            log(f">>> log() con flush=True → sin buffering <<<")
 
             await client.run_until_disconnected()
 
@@ -1306,5 +1308,5 @@ async def run_forever():
             await asyncio.sleep(15)
 
 
-log(">>> Iniciando servicio v9.11 — stop global + per-step retry + filtro fecha <<<")
+log(">>> Iniciando servicio v9.12 — stop global + per-step retry + filtro fecha + log flush <<<")
 client.loop.run_until_complete(run_forever())
