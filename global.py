@@ -923,7 +923,7 @@ class BotWorker:
                     self.wlog(f"===== PÁGINA {current_page} ===== (⏩ CACHE: {len(items)} items idénticos)")
                     self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
 
-                    # ─── STOP si la página cacheada no tiene items del día ───
+                    # ─── STOP si la página cacheada NO tiene ningún item del día ───
                     if STOP_ON_FIRST_EMPTY_PAGE and TODAY_ONLY:
                         if not any(self.is_today_item(it) for it in items):
                             self.wlog(f"   🛑 Página {current_page} (cache) sin items del día → fin del recorrido")
@@ -950,9 +950,16 @@ class BotWorker:
                 if not purchase_list:
                     self.page_cache[current_page] = items_tuple
                     if STOP_ON_FIRST_EMPTY_PAGE and TODAY_ONLY:
-                        self.wlog(f"   🛑 Página {current_page} sin items del día (y orden por fecha) → fin del recorrido")
-                        self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
-                        break
+                        # FIX v9.13: solo parar si la página NO tiene NINGÚN item del día.
+                        # Si tiene items del día pero ninguno pasó (productos.txt/precio),
+                        # seguimos a la siguiente página.
+                        has_today = any(self.is_today_item(it) for it in items)
+                        if not has_today:
+                            self.wlog(f"   🛑 Página {current_page} sin items del día (y orden por fecha) → fin del recorrido")
+                            self.metrics["page_times"].append((current_page, time.monotonic() - page_t0))
+                            break
+                        else:
+                            self.wlog(f"   ⚠️ Página {current_page} tiene items del día pero ninguno válido (productos.txt/precio) → siguiendo a siguiente página")
 
                 if purchase_list:
                     self.wlog(f"   → {len(purchase_list)} válidas en esta página:")
@@ -1275,7 +1282,7 @@ async def run_forever():
             client.add_event_handler(refund_handler, events.NewMessage())
             client.add_event_handler(manual_trigger_handler, events.NewMessage(outgoing=True))
 
-            log(">>> SERVICIO v9.12 ACTIVO — STOP GLOBAL + PER-STEP RETRY + FILTRO FECHA + LOG FLUSH <<<")
+            log(">>> SERVICIO v9.13 ACTIVO — STOP GLOBAL + PER-STEP RETRY + FILTRO FECHA + FIX STOP <<<")
             log(f">>> Logueado como: {me.first_name} (@{me.username}) <<<")
 
             if ENABLE_OLD:
@@ -1295,6 +1302,7 @@ async def run_forever():
             log(f">>> Filtro fecha: TODAY_ONLY={TODAY_ONLY} | STOP_ON_FIRST_EMPTY_PAGE={STOP_ON_FIRST_EMPTY_PAGE} <<<")
             log(f">>> Formato fecha esperado en base: YYYY_MM_DD (ej: 2026_12_27_...) <<<")
             log(f">>> log() con flush=True → sin buffering <<<")
+            log(f">>> STOP solo si la página NO tiene NINGÚN item del día (fix v9.13) <<<")
 
             await client.run_until_disconnected()
 
@@ -1308,5 +1316,5 @@ async def run_forever():
             await asyncio.sleep(15)
 
 
-log(">>> Iniciando servicio v9.12 — stop global + per-step retry + filtro fecha + log flush <<<")
+log(">>> Iniciando servicio v9.13 — stop global + per-step retry + filtro fecha + fix stop <<<")
 client.loop.run_until_complete(run_forever())
